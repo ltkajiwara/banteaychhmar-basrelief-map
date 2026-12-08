@@ -105,6 +105,7 @@
             width: 240px; max-width: calc(100vw - 48px); font-size: 13px; }
         .drawing-controls[hidden] { display: none !important; }
         .drawing-controls label { display: block; margin-bottom: 8px; }
+        .drawing-controls select { width: 100%; margin-bottom: 8px; }
         .drawing-controls input[type="range"] { width: 100%; }
         .drawing-controls p { margin: 6px 0 0; line-height: 1.4; }
     </style>
@@ -402,70 +403,106 @@
         }
 
 
-        // Drawing exports share the photographic base's full pixel canvas.
         function installDrawingControls() {
             const basePath = "NorthGallery_WestPart_tiled.dzi";
-            const drawingPath = "NorthGallery-WestPart-linework_aligned.dzi";
+            const paths = {
+                old: "NorthGallery-WestPart-linework_aligned.dzi",
+                fine: "NorthGallery-West-fineline-test.dzi"
+            };
             const panel = document.createElement("div");
             panel.className = "drawing-controls";
             panel.hidden = true;
-            panel.innerHTML = `<label><input type="checkbox" id="drawing-visible"> Show drawing</label>
+            panel.innerHTML = `<label for="drawing-layer">Drawing layer</label>
+                <select id="drawing-layer">
+                    <option value="">Off</option>
+                    <option value="old">AI Generated (old)</option>
+                    <option value="fine">GPT 6.2 Sol High</option>
+                </select>
                 <label for="drawing-opacity">Drawing opacity: <output id="drawing-opacity-value">60%</output></label>
                 <input id="drawing-opacity" type="range" min="0" max="100" value="60" step="1">
                 <p id="drawing-status" role="status" aria-live="polite"></p>`;
-            const toggle = panel.querySelector("#drawing-visible");
+            const selector = panel.querySelector("#drawing-layer");
             const slider = panel.querySelector("#drawing-opacity");
             const value = panel.querySelector("#drawing-opacity-value");
             const status = panel.querySelector("#drawing-status");
-            let drawing = null, loading = false, generation = 0;
-            const opacity = () => toggle.checked ? Number(slider.value) / 100 : 0;
+            const layers = new Map();
+            let generation = 0;
+
             function reset() {
                 generation++;
-                drawing = null; loading = false; toggle.checked = false;
-                panel.hidden = true; status.textContent = "";
-                slider.value = "60"; value.textContent = "60%";
+                layers.clear();
+                selector.value = "";
+                panel.hidden = true;
+                status.textContent = "";
+                slider.value = "60";
+                value.textContent = "60%";
             }
-            function update() {
+
+            function updateOpacity() {
                 value.textContent = slider.value + "%";
-                if (drawing) { drawing.setOpacity(opacity()); return; }
-                if (!toggle.checked || loading || activeDziPath !== basePath) return;
+                for (const [key, layer] of layers) {
+                    if (layer.item) layer.item.setOpacity(key === selector.value ? Number(slider.value) / 100 : 0);
+                }
+            }
+
+            function selectDrawing() {
+                updateOpacity();
+                const key = selector.value;
+                status.textContent = "";
+                if (!key || activeDziPath !== basePath) return;
                 const base = scanViewer.world.getItemAt(0);
                 if (!base) return;
+                const layer = layers.get(key);
+                if (layer) {
+                    if (!layer.item) status.textContent = "Loading drawing…";
+                    return;
+                }
+
                 const ticket = generation;
                 const bounds = base.getBounds();
-                loading = true; status.textContent = "Loading drawing…";
+                const pending = {};
+                layers.set(key, pending);
+                status.textContent = "Loading drawing…";
+                const isCurrentScan = () => ticket === generation &&
+                    activeDziPath === basePath && scanViewer.world.getItemAt(0) === base;
+                function showError(message) {
+                    layers.delete(key);
+                    if (selector.value === key) {
+                        selector.value = "";
+                        status.textContent = message;
+                    }
+                }
+
                 scanViewer.addTiledImage({
-                    tileSource: drawingPath,
+                    tileSource: paths[key],
                     x: bounds.x, y: bounds.y, width: bounds.width,
-                    opacity: opacity(),
+                    opacity: 0,
                     success: function(event) {
-                        if (ticket !== generation || activeDziPath !== basePath ||
-                            scanViewer.world.getItemAt(0) !== base) {
+                        if (!isCurrentScan()) {
                             if (scanViewer.world.getIndexOfItem(event.item) >= 0)
                                 scanViewer.world.removeItem(event.item);
                             return;
                         }
-                        loading = false;
-                        const a = base.getContentSize(), b = event.item.getContentSize();
-                        if (a.x !== b.x || a.y !== b.y) {
+                        // The old drawing is a full-canvas export at the photo's resolution.
+                        // The test drawing covers the elevation at a lower resolution.
+                        const photoSize = base.getContentSize(), drawingSize = event.item.getContentSize();
+                        if (key === "old" && (photoSize.x !== drawingSize.x || photoSize.y !== drawingSize.y)) {
                             scanViewer.world.removeItem(event.item);
-                            toggle.checked = false;
-                            status.textContent = "Drawing dimensions differ from the photo. Check the full-canvas export.";
+                            showError("Drawing dimensions differ from the photo. Check the full-canvas export.");
                             return;
                         }
-                        drawing = event.item;
-                        drawing.setOpacity(opacity());
-                        status.textContent = "";
+                        pending.item = event.item;
+                        updateOpacity();
+                        if (selector.value === key) status.textContent = "";
                     },
                     error: function() {
-                        if (ticket !== generation) return;
-                        loading = false; toggle.checked = false;
-                        status.textContent = "Drawing could not load. Check that its DZI and tile folder are uploaded, then try again.";
+                        if (isCurrentScan())
+                            showError("Drawing could not load. Check that its DZI and tile folder are uploaded, then try again.");
                     }
                 });
             }
-            toggle.addEventListener("change", update);
-            slider.addEventListener("input", update);
+            selector.addEventListener("change", selectDrawing);
+            slider.addEventListener("input", updateOpacity);
             scanViewer.addControl(panel, {
                 anchor: OpenSeadragon.ControlAnchor.BOTTOM_LEFT, autoFade: false
             });
@@ -568,19 +605,24 @@
                 }
                 return {outer,cutouts};
             }
-            function cropItem(item) {
+            function cropItem(item, world) {
                 if(!item) return;
                 const shape=displayShape();
                 if(!shape.outer || shape.outer.length<3) { item.resetCroppingPolygons(); return; }
                 // OpenSeadragon 4.1 uses the non-zero winding rule:
                 // outer and opening paths must have opposite directions.
-                item.setCroppingPolygons([
-                    winding(shape.outer,true), ...shape.cutouts.map(h=>winding(h,false))
-                ]);
+                const base = world.getItemAt(0) || item;
+                // All drawing layers use the photo's origin and displayed width.
+                // Convert the crop from photo pixels to this layer's native pixels.
+                const scale = item.getContentSize().x / base.getContentSize().x;
+                const polygons = [winding(shape.outer,true), ...shape.cutouts.map(h=>winding(h,false))];
+                item.setCroppingPolygons(scale === 1 ? polygons : polygons.map(polygon =>
+                    polygon.map(({x, y}) => ({x: x * scale, y: y * scale}))
+                ));
             }
             function applyCrop() {
-                for(let i=0;i<scanViewer.world.getItemCount();i++) cropItem(scanViewer.world.getItemAt(i));
-                for(let i=0;i<scanViewer.navigator.world.getItemCount();i++) cropItem(scanViewer.navigator.world.getItemAt(i));
+                for(let i=0;i<scanViewer.world.getItemCount();i++) cropItem(scanViewer.world.getItemAt(i), scanViewer.world);
+                for(let i=0;i<scanViewer.navigator.world.getItemCount();i++) cropItem(scanViewer.navigator.world.getItemAt(i), scanViewer.navigator.world);
                 scanViewer.forceRedraw(); scanViewer.navigator.forceRedraw();
             }
             function setTracing(value) {
@@ -719,12 +761,12 @@
             });
             scanViewer.addHandler("canvas-double-click",e=>{if(tracing)e.preventDefaultAction=true;});
             // New drawing layers use the same saved wall outline and openings.
-            scanViewer.world.addHandler("add-item", e => cropItem(e.item));
-            scanViewer.navigator.world.addHandler("add-item", e => cropItem(e.item));
+            scanViewer.world.addHandler("add-item", e => cropItem(e.item, scanViewer.world));
+            scanViewer.navigator.world.addHandler("add-item", e => cropItem(e.item, scanViewer.navigator.world));
             scanViewer.addHandler("animation",drawGuide); scanViewer.addHandler("resize",drawGuide);
             scanViewer.addHandler("open",()=>{resetDraft(); summary();});
             scanViewer.navigator.addHandler("open",()=>{
-                cropItem(scanViewer.navigator.world.getItemAt(0)); scanViewer.navigator.forceRedraw();
+                cropItem(scanViewer.navigator.world.getItemAt(0), scanViewer.navigator.world); scanViewer.navigator.forceRedraw();
             });
             scanViewer.addHandler("close",()=>{
                 points=[]; previewing=false; setTracing(false); drawGuide();
