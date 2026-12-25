@@ -108,6 +108,40 @@
         .drawing-controls select { width: 100%; margin-bottom: 8px; }
         .drawing-controls input[type="range"] { width: 100%; }
         .drawing-controls p { margin: 6px 0 0; line-height: 1.4; }
+        /* OpenSeadragon sets inline padding on docked controls. */
+        .drawing-controls { padding: 12px !important; }
+        /* The ruler lives in the scan viewer, including fullscreen mode. */
+        .measure-control { margin: 12px; font: 13px/1.4 sans-serif; color: #fff; text-align: left; }
+        .measure-control [hidden], .measure-control[hidden] { display: none !important; }
+        .measure-control button { border-radius: 6px; cursor: pointer; padding: 8px 12px;
+            border: 1px solid #647486; background: #233242; color: white; font: inherit; }
+        .measure-control button:hover:enabled { background: #364b5f; }
+        .measure-control button:focus-visible { outline: 2px solid #ffcc70; outline-offset: 2px; }
+        .measure-control button:disabled { opacity: .48; cursor: default; }
+        #measure-toggle { display: flex; margin-left: auto; align-items: center; gap: 8px;
+            font-weight: 600; min-height: 42px; box-shadow: 0 3px 10px #0003; }
+        #measure-toggle[aria-pressed="true"] { background: #ffcc70; border-color: #ffcc70; color: #18212a; }
+        #measure-details { margin-top: 6px; width: 232px; max-width: calc(100vw - 52px);
+            border: 1px solid #647486; border-radius: 6px; background: rgba(24,33,42,.97); padding: 12px; }
+        #measure-details strong { font-weight: 500; color: #d4dee6; }
+        #measure-total { display: block; font-size: 23px; font-weight: 600;
+            font-variant-numeric: tabular-nums; line-height: 1.3; overflow-wrap: anywhere; }
+        #measure-hint { margin: 6px 0 10px; color: #dce6ef; }
+        .measure-actions { display: flex; gap: 6px; }
+        .measure-actions button { flex: 1; padding: 6px 4px; }
+        .measure-guide { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden;
+            pointer-events: none; user-select: none; }
+        #openseadragon-viewer.measuring .annotation-marker { visibility: hidden; }
+        #openseadragon-viewer.measuring .openseadragon-canvas { cursor: crosshair; }
+        @media (max-width: 500px), (max-height: 520px) {
+            .measure-control { margin: 6px; font-size: 12px; }
+            #measure-details { width: 180px; padding: 8px; }
+            #measure-total { font-size: 18px; }
+            #back-button { font-size: 12px; padding: 9px; left: 6px; top: 6px; }
+            #measure-toggle { padding: 6px 8px; min-height: 36px; }
+            .drawing-controls { width: 176px; padding: 8px !important; margin: 6px; }
+            .scan-credits { white-space: normal; max-width: 36vw; font-size: 10px; }
+        }
     </style>
 </head>
 <body>
@@ -299,6 +333,7 @@
             });
             installMaskEditor();
             installDrawingControls();
+            if (!maskEditMode) installDistanceTool(scanViewer);
 
             // Coordinate Helper (Runs once and stays registered)
             scanViewer.addHandler('canvas-click', function(event) {
@@ -403,11 +438,162 @@
         }
 
 
+        // Use the native photogrammetry DZI, never an overlay or a screen measurement.
+        // For each calibrated elevation, enter base-image pixels / known centimetres.
+        // Unlisted scans and null values report pixels. Assumes an isotropic scale.
+        const pixelsPerCmByScan = {
+            "NorthGallery_WestPart_tiled.dzi": null // N3
+        };
+
+        function installDistanceTool(osd) {
+            const host = document.getElementById("openseadragon-viewer");
+            const control = document.createElement("div");
+            control.className = "measure-control";
+            control.hidden = true;
+            control.innerHTML = `
+                <button type="button" id="measure-toggle" aria-pressed="false" aria-controls="measure-details">
+                    <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+                         stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M2 13.5 13.5 2 18 6.5 6.5 18Z M5 10.5l2 2 M8 7.5l3 3 M11 4.5l2 2"/>
+                    </svg>
+                    Measure distance
+                </button>
+                <div id="measure-details" hidden>
+                    <strong>Total distance</strong>
+                    <output id="measure-total" aria-live="polite" aria-label="Total distance"></output>
+                    <p id="measure-hint"></p>
+                    <div class="measure-actions">
+                        <button type="button" id="measure-undo">Undo</button>
+                        <button type="button" id="measure-clear">Clear</button>
+                        <button type="button" id="measure-close">Close</button>
+                    </div>
+                </div>`;
+            osd.addControl(control, {anchor: OpenSeadragon.ControlAnchor.TOP_RIGHT, autoFade: false});
+            const get = id => control.querySelector("#measure-" + id);
+            const toggle = get("toggle"), details = get("details"), hint = get("hint");
+            const total = get("total"), undo = get("undo"), clear = get("clear");
+            const ns = "http://www.w3.org/2000/svg";
+            const guide = document.createElementNS(ns, "svg");
+            guide.setAttribute("class", "measure-guide");
+            guide.setAttribute("aria-hidden", "true");
+            osd.canvas.appendChild(guide);
+
+            let active = false, dragged = -1;
+            const points = [];
+            const base = () => osd.world.getItemAt(0);
+            const distance = (a,b) => Math.hypot(b.x-a.x, b.y-a.y);
+            const number = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
+            function format(pixels) {
+                const scale = pixelsPerCmByScan[activeDziPath];
+                return Number.isFinite(scale) && scale > 0
+                    ? number.format(pixels / scale) + " cm" : number.format(pixels) + " px";
+            }
+            function imagePoint(position) {
+                const item = base();
+                if (!item) return null;
+                const p = item.viewportToImageCoordinates(osd.viewport.pointFromPixel(position, true), true);
+                const size = item.getContentSize();
+                return p.x >= 0 && p.y >= 0 && p.x <= size.x && p.y <= size.y ? p : null;
+            }
+            function screenPoint(p) {
+                return osd.viewport.pixelFromPoint(base().imageToViewportCoordinates(p, true), true);
+            }
+            function svg(tag, attrs) {
+                const el = document.createElementNS(ns, tag);
+                for (const [k,v] of Object.entries(attrs)) el.setAttribute(k,v);
+                guide.appendChild(el);
+                return el;
+            }
+            function draw() {
+                guide.replaceChildren();
+                if (!active || !points.length || !base()) return;
+                const xy = points.map(screenPoint);
+                const path = xy.map(p => p.x + "," + p.y).join(" ");
+                for (const [stroke,width] of [["#17232f",5],["#ffcc70",2.5]]) {
+                    svg("polyline", {points:path, stroke, "stroke-width":width, fill:"none", "stroke-linejoin":"round"});
+                }
+                for (let i = 1; i < xy.length; i++) {
+                    const a=xy[i-1], b=xy[i], label=format(distance(points[i-1], points[i]));
+                    const w=label.length*8+18;
+                    if (distance(a,b) < w+16) continue;
+                    const x=(a.x+b.x)/2, y=(a.y+b.y)/2-18;
+                    svg("rect", {x:x-w/2, y:y-12, width:w, height:24, rx:5, fill:"#18212a"});
+                    svg("text", {x, y:y+4, "text-anchor":"middle", "font-size":13, "font-weight":600,
+                        fill:"white"}).textContent=label;
+                }
+                xy.forEach(({x,y},i) => svg("circle", {cx:x, cy:y, r:5.5, stroke:"#17232f",
+                    "stroke-width":2.5, fill:i===xy.length-1 ? "#ffcc70" : "#fff"}));
+            }
+            function refresh() {
+                let length = 0;
+                for (let i=1; i<points.length; i++) length += distance(points[i-1],points[i]);
+                total.textContent = format(length);
+                undo.disabled = clear.disabled = !points.length;
+                hint.textContent = points.length === 0 ? "Click a starting point on the elevation." :
+                    points.length === 1 ? "Click a second point to measure." :
+                    "Click to extend the path. Drag a point to adjust it.";
+                draw();
+            }
+            function setActive(on) {
+                active = on;
+                dragged = -1;
+                points.length = 0;
+                host.classList.toggle("measuring", on);
+                toggle.setAttribute("aria-pressed", String(on));
+                details.hidden = !on;
+                refresh();
+            }
+            toggle.onclick = () => setActive(!active);
+            undo.onclick = () => { points.pop(); refresh(); };
+            clear.onclick = () => { points.length = 0; refresh(); };
+            get("close").onclick = () => { setActive(false); toggle.focus(); };
+            document.addEventListener("keydown", e => {
+                if (active && e.key === "Escape" && e.target.tagName !== "SELECT") setActive(false);
+            });
+
+            osd.addHandler("canvas-click", e => {
+                if (!active) return;
+                e.preventDefaultAction = true;
+                if (!e.quick || !base() || dragged >= 0) return;
+                const p = imagePoint(e.position);
+                if (!p) { hint.textContent = "Choose a point inside the elevation."; return; }
+                if (points.length && distance(screenPoint(points[points.length-1]),e.position) < 3) return;
+                points.push(p);
+                refresh();
+            });
+            osd.addHandler("canvas-double-click", e => { if (active) e.preventDefaultAction = true; });
+            osd.addHandler("canvas-press", e => {
+                dragged = -1;
+                if (!active || !base()) return;
+                let radius = e.pointerType === "touch" ? 17 : 9;
+                points.forEach((p,i) => {
+                    const d = distance(screenPoint(p),e.position);
+                    if (d <= radius) { dragged=i; radius=d; }
+                });
+            });
+            osd.addHandler("canvas-drag", e => {
+                if (!active || dragged < 0) return;
+                e.preventDefaultAction = true;
+                const p = imagePoint(e.position);
+                if (p) { points[dragged]=p; refresh(); }
+            });
+            osd.addHandler("canvas-drag-end", e => {
+                if (dragged >= 0) e.preventDefaultAction = true;
+                dragged = -1;
+            });
+            for (const event of ["animation","resize","update-viewport"]) {
+                osd.addHandler(event, () => { if (active && points.length) draw(); });
+            }
+            osd.addHandler("close", () => { setActive(false); control.hidden=true; });
+            osd.addHandler("open", () => { setActive(false); control.hidden=!base(); });
+        }
+
         function installDrawingControls() {
             const basePath = "NorthGallery_WestPart_tiled.dzi";
             const paths = {
                 old: "NorthGallery-WestPart-linework_aligned.dzi",
-                fine: "NorthGallery-West-fineline-test.dzi"
+                fine: "NorthGallery-West-fineline-test.dzi",
+                astra: "NorthGallery-West-sandstone-gray.dzi"
             };
             const panel = document.createElement("div");
             panel.className = "drawing-controls";
@@ -417,6 +603,7 @@
                     <option value="">Off</option>
                     <option value="old">AI Generated (old)</option>
                     <option value="fine">GPT 6.2 Sol High</option>
+                    <option value="astra">6.3 Astra High</option>
                 </select>
                 <label for="drawing-opacity">Drawing opacity: <output id="drawing-opacity-value">60%</output></label>
                 <input id="drawing-opacity" type="range" min="0" max="100" value="60" step="1">
@@ -484,7 +671,7 @@
                             return;
                         }
                         // The old drawing is a full-canvas export at the photo's resolution.
-                        // The test drawing covers the elevation at a lower resolution.
+                        // The fine and Astra drawings cover the elevation at a lower resolution.
                         const photoSize = base.getContentSize(), drawingSize = event.item.getContentSize();
                         if (key === "old" && (photoSize.x !== drawingSize.x || photoSize.y !== drawingSize.y)) {
                             scanViewer.world.removeItem(event.item);
